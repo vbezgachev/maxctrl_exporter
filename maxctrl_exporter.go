@@ -14,6 +14,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -21,10 +22,12 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -34,6 +37,11 @@ import (
 const (
 	metricsPath = "/metrics"
 	localIP     = "0.0.0.0"
+
+	// Just below Prometheus' default scrape_timeout of 10s, so that a slow
+	// MaxScale is reported in the scrape (maxctrl_up 0 and the
+	// maxctrl_scrape_collector_* metrics) instead of the scrape timing out.
+	defaultMaxScaleTimeout = 9 * time.Second
 )
 
 var (
@@ -46,6 +54,9 @@ var (
 	maxScaleTLSInsecureSkipVerify bool   // Disable TLS verify
 )
 
+// Deadline for one collection (all MaxScale REST calls)
+var maxScaleTimeout time.Duration
+
 type ConfigValues struct {
 	Url                   string `yaml:"url"`
 	Username              string `yaml:"username"`
@@ -53,6 +64,7 @@ type ConfigValues struct {
 	ExporterPort          string `yaml:"exporter_port"`
 	CACertificate         string `yaml:"caCertificate"`
 	TLSInsecureSkipVerify bool   `yaml:"tlsInsecureSkipVerify" default:"false"`
+	TimeoutSeconds        string `yaml:"timeout_seconds"`
 }
 
 // MaxScale contains connection parameters to the server and metric maps
@@ -61,8 +73,12 @@ type MaxScale struct {
 	username              string
 	password              string
 	transport             *http.Transport
+	timeout               time.Duration
 	up                    prometheus.Gauge
 	totalScrapes          prometheus.Counter
+	scrapeDuration        prometheus.Gauge
+	collectorDuration     *prometheus.GaugeVec
+	collectorSuccess      *prometheus.GaugeVec
 	serverMetrics         map[string]Metric
 	serviceMetrics        map[string]Metric
 	monitorMetrics        map[string]Metric
@@ -71,7 +87,7 @@ type MaxScale struct {
 }
 
 // NewExporter creates a new instance of the MaxScale
-func NewExporter(url string, username string, password string, caCertificate string, tlsInsecureSkipVerify bool) (*MaxScale, error) {
+func NewExporter(url string, username string, password string, caCertificate string, tlsInsecureSkipVerify bool, timeout time.Duration) (*MaxScale, error) {
 	rootCAs, _ := x509.SystemCertPool()
 	if rootCAs == nil {
 		rootCAs = x509.NewCertPool()
@@ -100,6 +116,7 @@ func NewExporter(url string, username string, password string, caCertificate str
 		username:  username,
 		password:  password,
 		transport: transport,
+		timeout:   timeout,
 		up: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: Namespace,
 			Name:      "up",
@@ -110,6 +127,21 @@ func NewExporter(url string, username string, password string, caCertificate str
 			Name:      "exporter_total_scrapes",
 			Help:      "Current total MaxScale scrapes",
 		}),
+		scrapeDuration: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Name:      "scrape_duration_seconds",
+			Help:      "Duration of the last collection from MaxScale",
+		}),
+		collectorDuration: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Name:      "scrape_collector_duration_seconds",
+			Help:      "Duration of the last request to each MaxScale REST API endpoint",
+		}, []string{"endpoint"}),
+		collectorSuccess: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Name:      "scrape_collector_success",
+			Help:      "Whether the last request to each MaxScale REST API endpoint succeeded",
+		}, []string{"endpoint"}),
 		serverMetrics:         ServerMetrics,
 		serviceMetrics:        ServiceMetrics,
 		maxscaleStatusMetrics: MaxscaleStatusMetrics,
@@ -139,36 +171,44 @@ func (m *MaxScale) Describe(ch chan<- *prometheus.Desc) {
 
 	ch <- m.up.Desc()
 	ch <- m.totalScrapes.Desc()
+	ch <- m.scrapeDuration.Desc()
+	m.collectorDuration.Describe(ch)
+	m.collectorSuccess.Describe(ch)
 }
 
 // Collect fetches the stats from configured MaxScale location and delivers them
 // as Prometheus metrics. It implements prometheus.Collector.
 func (m *MaxScale) Collect(ch chan<- prometheus.Metric) {
 	m.totalScrapes.Inc()
+	start := time.Now()
+
+	// Without a deadline a slow MaxScale leaves the collection running after the scraper has given up.
+	ctx, cancel := context.WithTimeout(context.Background(), m.timeout)
+	defer cancel()
 
 	var parseErrors = false
 
-	if err := m.parseServers(ch); err != nil {
+	if err := m.parseServers(ctx, ch); err != nil {
 		parseErrors = true
 		log.Print(err)
 	}
 
-	if err := m.parseServices(ch); err != nil {
+	if err := m.parseServices(ctx, ch); err != nil {
 		parseErrors = true
 		log.Print(err)
 	}
 
-	if err := m.parseMaxscaleStatus(ch); err != nil {
+	if err := m.parseMaxscaleStatus(ctx, ch); err != nil {
 		parseErrors = true
 		log.Print(err)
 	}
 
-	if err := m.parseThreadStatus(ch); err != nil {
+	if err := m.parseThreadStatus(ctx, ch); err != nil {
 		parseErrors = true
 		log.Print(err)
 	}
 
-	if err := m.parseMonitors(ch); err != nil {
+	if err := m.parseMonitors(ctx, ch); err != nil {
 		parseErrors = true
 		log.Print(err)
 	}
@@ -179,13 +219,25 @@ func (m *MaxScale) Collect(ch chan<- prometheus.Metric) {
 		m.up.Set(1)
 	}
 
+	m.scrapeDuration.Set(time.Since(start).Seconds())
+
 	ch <- m.up
 	ch <- m.totalScrapes
+	ch <- m.scrapeDuration
+	m.collectorDuration.Collect(ch)
+	m.collectorSuccess.Collect(ch)
 }
 
-func (m *MaxScale) getStatistics(path string, v interface{}) error {
+func (m *MaxScale) getStatistics(ctx context.Context, path string, v interface{}) error {
+	start := time.Now()
+	success := 0.0
+	defer func() {
+		m.collectorDuration.WithLabelValues(path).Set(time.Since(start).Seconds())
+		m.collectorSuccess.WithLabelValues(path).Set(success)
+	}()
+
 	var err error
-	req, err := http.NewRequest("GET", m.url+"/v1"+path, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", m.url+"/v1"+path, nil)
 	if err != nil {
 		return err
 	}
@@ -204,7 +256,11 @@ func (m *MaxScale) getStatistics(path string, v interface{}) error {
 		return err
 	}
 
-	return json.NewDecoder(resp.Body).Decode(v)
+	if err := json.NewDecoder(resp.Body).Decode(v); err != nil {
+		return err
+	}
+	success = 1
+	return nil
 }
 
 func serverUp(status string) int {
@@ -229,9 +285,9 @@ func (m *MaxScale) createMetricForPrometheus(metricsMap map[string]Metric, metri
 	)
 }
 
-func (m *MaxScale) parseServers(ch chan<- prometheus.Metric) error {
+func (m *MaxScale) parseServers(ctx context.Context, ch chan<- prometheus.Metric) error {
 	var servers Servers
-	err := m.getStatistics("/servers", &servers)
+	err := m.getStatistics(ctx, "/servers", &servers)
 
 	if err != nil {
 		return err
@@ -253,9 +309,9 @@ func (m *MaxScale) parseServers(ch chan<- prometheus.Metric) error {
 	return nil
 }
 
-func (m *MaxScale) parseServices(ch chan<- prometheus.Metric) error {
+func (m *MaxScale) parseServices(ctx context.Context, ch chan<- prometheus.Metric) error {
 	var services Services
-	err := m.getStatistics("/services", &services)
+	err := m.getStatistics(ctx, "/services", &services)
 
 	if err != nil {
 		return err
@@ -275,9 +331,9 @@ func (m *MaxScale) parseServices(ch chan<- prometheus.Metric) error {
 	return nil
 }
 
-func (m *MaxScale) parseMaxscaleStatus(ch chan<- prometheus.Metric) error {
+func (m *MaxScale) parseMaxscaleStatus(ctx context.Context, ch chan<- prometheus.Metric) error {
 	var maxscaleStatus MaxscaleStatus
-	err := m.getStatistics("/maxscale", &maxscaleStatus)
+	err := m.getStatistics(ctx, "/maxscale", &maxscaleStatus)
 
 	if err != nil {
 		return err
@@ -305,9 +361,9 @@ func (m *MaxScale) parseMaxscaleStatus(ch chan<- prometheus.Metric) error {
 	return nil
 }
 
-func (m *MaxScale) parseMonitors(ch chan<- prometheus.Metric) error {
+func (m *MaxScale) parseMonitors(ctx context.Context, ch chan<- prometheus.Metric) error {
 	var monitors Monitors
-	err := m.getStatistics("/monitors", &monitors)
+	err := m.getStatistics(ctx, "/monitors", &monitors)
 
 	if err != nil {
 		return err
@@ -340,9 +396,9 @@ func (m *MaxScale) parseMonitors(ch chan<- prometheus.Metric) error {
 	return nil
 }
 
-func (m *MaxScale) parseThreadStatus(ch chan<- prometheus.Metric) error {
+func (m *MaxScale) parseThreadStatus(ctx context.Context, ch chan<- prometheus.Metric) error {
 	var threadStatus ThreadStatus
-	err := m.getStatistics("/maxscale/threads", &threadStatus)
+	err := m.getStatistics(ctx, "/maxscale/threads", &threadStatus)
 
 	if err != nil {
 		return err
@@ -436,6 +492,20 @@ func parseConfigFile(contents []byte) {
 		maxScaleCACertificate = config.CACertificate
 	}
 	maxScaleTLSInsecureSkipVerify = config.TLSInsecureSkipVerify
+	if config.TimeoutSeconds != "" {
+		if maxScaleTimeout, err = parseTimeoutSeconds(config.TimeoutSeconds); err != nil {
+			log.Fatalf("Invalid timeout_seconds in config file: %v", err)
+		}
+	}
+}
+
+// parseTimeoutSeconds parses a positive number of seconds such as "4" or "2.5"
+func parseTimeoutSeconds(value string) (time.Duration, error) {
+	seconds, err := strconv.ParseFloat(value, 64)
+	if err != nil || math.IsNaN(seconds) || seconds <= 0 {
+		return 0, fmt.Errorf("timeout %q must be a positive number of seconds", value)
+	}
+	return time.Duration(seconds * float64(time.Second)), nil
 }
 
 func setConfigFromEnvironmentVars() {
@@ -449,6 +519,16 @@ func setConfigFromEnvironmentVars() {
 	}
 	maxScaleCACertificate = GetEnvVar("MAXSCALE_CA_CERTIFICATE", "")
 	maxctrlExporterConfigFile = GetEnvVar("MAXCTRL_EXPORTER_CFG_FILE", "maxctrl_exporter.yaml")
+	if maxScaleTimeout, err = parseTimeoutSeconds(GetEnvVar("MAXSCALE_TIMEOUT_SECONDS", strconv.FormatFloat(defaultMaxScaleTimeout.Seconds(), 'f', -1, 64))); err != nil {
+		log.Fatalf("Invalid MAXSCALE_TIMEOUT_SECONDS: %v", err)
+	}
+}
+
+// newMetricsHandler serves one scrape at a time: a scrape arriving while a collection runs gets 503
+// instead of starting a second collection against MaxScale.
+func newMetricsHandler(reg prometheus.Registerer, gatherer prometheus.Gatherer) http.Handler {
+	return promhttp.InstrumentMetricHandler(reg,
+		promhttp.HandlerFor(gatherer, promhttp.HandlerOpts{MaxRequestsInFlight: 1}))
 }
 
 func main() {
@@ -456,15 +536,15 @@ func main() {
 	readConfigFile(maxctrlExporterConfigFile)
 
 	log.Print("Starting MaxScale exporter")
-	log.Printf("Scraping MaxScale JSON API at: %s", maxScaleUrl)
+	log.Printf("Scraping MaxScale JSON API at: %s, timeout %v", maxScaleUrl, maxScaleTimeout)
 
-	exporter, err := NewExporter(maxScaleUrl, maxScaleUsername, maxScalePassword, maxScaleCACertificate, maxScaleTLSInsecureSkipVerify)
+	exporter, err := NewExporter(maxScaleUrl, maxScaleUsername, maxScalePassword, maxScaleCACertificate, maxScaleTLSInsecureSkipVerify, maxScaleTimeout)
 	if err != nil {
 		log.Fatalf("Failed to start maxscale exporter: %v\n", err)
 	}
 
 	prometheus.MustRegister(exporter)
-	http.Handle(metricsPath, promhttp.Handler())
+	http.Handle(metricsPath, newMetricsHandler(prometheus.DefaultRegisterer, prometheus.DefaultGatherer))
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`<html>
 			<head><title>MaxScale Exporter</title></head>
