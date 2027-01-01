@@ -6,6 +6,9 @@ The Exporter exports the MaxScale metrics for Prometheus:
 - Service session count
 - MaxScale instance status
 - Event statistics per started thread
+- Exporter collection timing: `maxctrl_scrape_duration_seconds` for the
+  whole collection, `maxctrl_scrape_collector_duration_seconds` and
+  `maxctrl_scrape_collector_success` per MaxScale REST API endpoint
 
 ## MaxScale requirements
 
@@ -44,6 +47,11 @@ We have prepared a Docker-compose file for a local try. Upon start, you get runn
 - MAXSCALE_CA_CERTIFICATE. Certificate to use to verify a secure connection
 - MAXSCALE_EXPORTER_PORT. Port that the Exporter expose to provide metrics for Prometheus
 - MAXSCALE_TLS_INSECURE_SKIP_VERIFY. Boolean to skip TLS verification, default is `false`
+- MAXSCALE_TIMEOUT_SECONDS. Deadline in seconds for one collection (all
+  MaxScale REST API calls of a scrape), default is `9`; it must be a
+  positive number. Set it below the scrape timeout. A scrape arriving
+  while a collection is still running gets HTTP 503 instead of starting a
+  second collection against MaxScale.
 
 ### Run
 
